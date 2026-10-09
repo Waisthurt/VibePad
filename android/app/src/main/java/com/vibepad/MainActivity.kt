@@ -10,6 +10,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -24,6 +26,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -40,23 +44,33 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.layout.boundsInParent
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -194,11 +208,7 @@ private fun VibePadScreen(connection: VibeSocket) {
             minLines = 3,
             maxLines = 5
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            connection.quickActionOrder.forEach { action ->
-                QuickActionButton(action, connection, text, onTextChange = { text = it }, modifier = Modifier.weight(1f))
-            }
-        }
+        QuickActionRow(connection, text, onTextChange = { text = it })
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
             Touchpad(connection, Modifier.fillMaxSize())
             if (showExtractedToast) {
@@ -238,6 +248,7 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
         } else {
         Column(
             modifier = Modifier
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 8.dp)
                 // 设置弹层同样需要避开三键/手势导航栏，不能让最后一项被系统栏盖住。
                 .navigationBarsPadding()
@@ -287,6 +298,7 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
                     onCheckedChange = connection::updateAutoReconnect
                 )
             }
+            UploadSideSwipeSetting(connection)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -302,7 +314,7 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
             }
             Text("关于", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 24.dp))
             Text(
-                "版本 0.1.6",
+                "版本 0.1.7",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)
@@ -317,6 +329,67 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
             )
         }
         }
+    }
+}
+
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+private fun UploadSideSwipeSetting(connection: VibeSocket) {
+    val tooltipState = rememberTooltipState(isPersistent = true)
+    val scope = rememberCoroutineScope()
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("上传按钮侧划", style = MaterialTheme.typography.titleMedium)
+                TooltipBox(
+                    positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                    tooltip = {
+                        val bubbleShape = RoundedCornerShape(16.dp)
+                        Surface(
+                            modifier = Modifier
+                                .widthIn(max = 280.dp)
+                                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f), bubbleShape),
+                            shape = bubbleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            shadowElevation = 8.dp
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("上传并回车", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                                Text("按住上传，朝回车所在方向划出按钮后松手。回车在左就左划，在右就右划，不必划到回车上。", style = MaterialTheme.typography.bodySmall)
+                                Text("松手时，手指需保持在回车按钮的上下边界内；滑得过高或过低会取消。", style = MaterialTheme.typography.bodySmall)
+                                Text("在上传内松手仅上传。关闭此功能后恢复普通点击。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    },
+                    state = tooltipState,
+                    enableUserInput = false
+                ) {
+                    IconButton(
+                        onClick = {
+                            if (tooltipState.isVisible) tooltipState.dismiss()
+                            else scope.launch { tooltipState.show() }
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.HelpOutline,
+                            contentDescription = "上传按钮侧划说明",
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            Text("侧划上传并回车", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = connection.uploadSideSwipeEnabled, onCheckedChange = connection::updateUploadSideSwipe)
     }
 }
 
@@ -413,12 +486,80 @@ private fun moveQuickAction(order: List<QuickAction>, from: Int, to: Int): List<
 }
 
 @Composable
+private fun QuickActionRow(connection: VibeSocket, text: String, onTextChange: (String) -> Unit) {
+    val order = connection.quickActionOrder
+    val buttonBounds = remember(order) { mutableMapOf<QuickAction, Rect>() }
+    var uploadReleaseTarget by remember { mutableStateOf<QuickAction?>(null) }
+    val view = LocalView.current
+    val upload by rememberUpdatedState(newValue = { submitAfterPaste: Boolean ->
+        if (connection.paste(text, submitAfterPaste)) {
+            onTextChange("")
+            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+    })
+
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (connection.uploadSideSwipeEnabled) Modifier.pointerInput(connection, order) {
+                awaitEachGesture {
+                    // Claim only gestures that start on Upload, before child click handlers.
+                    // Tracking the same pointer through release avoids an extra Enter click.
+                    val down = awaitFirstDown(pass = PointerEventPass.Initial)
+                    val uploadBounds = buttonBounds[QuickAction.UPLOAD] ?: return@awaitEachGesture
+                    if (!uploadBounds.contains(down.position)) return@awaitEachGesture
+                    val enterBounds = buttonBounds[QuickAction.ENTER] ?: return@awaitEachGesture
+                    val enterToRight = enterBounds.center.x > uploadBounds.center.x
+                    down.consume()
+                    uploadReleaseTarget = QuickAction.UPLOAD
+                    var cancelled = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val pointer = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (pointer.isConsumed || event.changes.any { it.id != down.id && it.pressed }) cancelled = true
+                            val target = if (cancelled) null else when {
+                                uploadBounds.contains(pointer.position) -> QuickAction.UPLOAD
+                                pointer.position.y < enterBounds.top || pointer.position.y >= enterBounds.bottom -> null
+                                enterToRight && pointer.position.x >= uploadBounds.right -> QuickAction.ENTER
+                                !enterToRight && pointer.position.x < uploadBounds.left -> QuickAction.ENTER
+                                else -> null
+                            }
+                            if (target == QuickAction.ENTER && uploadReleaseTarget != target) {
+                                view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            }
+                            uploadReleaseTarget = target
+                            event.changes.forEach { it.consume() }
+                            if (!pointer.pressed) {
+                                if (target != null) upload(target == QuickAction.ENTER)
+                                break
+                            }
+                        }
+                    } finally {
+                        uploadReleaseTarget = null
+                    }
+                }
+            } else Modifier)
+    ) {
+        order.forEach { action ->
+            QuickActionButton(
+                action, connection, text, onTextChange,
+                modifier = Modifier.weight(1f).onGloballyPositioned { buttonBounds[action] = it.boundsInParent() },
+                highlighted = uploadReleaseTarget == action
+            )
+        }
+    }
+}
+
+@Composable
 private fun QuickActionButton(
     action: QuickAction,
     connection: VibeSocket,
     text: String,
     onTextChange: (String) -> Unit,
-    modifier: Modifier
+    modifier: Modifier,
+    highlighted: Boolean = false
 ) {
     val view = LocalView.current
     when (action) {
@@ -426,23 +567,24 @@ private fun QuickActionButton(
         QuickAction.PASTE -> ActionButton(action.label, modifier) { connection.clipboard("paste"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
         QuickAction.SELECT_ALL -> ActionButton(action.label, modifier) { connection.clipboard("select_all"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
         QuickAction.EXTRACT -> ActionButton(action.label, modifier) { connection.clipboard("extract"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
-        QuickAction.UPLOAD -> ActionButton(action.label, modifier) {
-            connection.paste(text)
-            if (connection.state == ConnectionState.CONNECTED) onTextChange("")
+        QuickAction.UPLOAD -> ActionButton(action.label, modifier, highlighted) {
+            if (connection.paste(text)) onTextChange("")
         }
-        QuickAction.ENTER -> ActionButton(action.label, modifier) { connection.key("ENTER", "press"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+        QuickAction.ENTER -> ActionButton(action.label, modifier, highlighted) { connection.key("ENTER", "press"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
         QuickAction.BACKSPACE -> HoldBackspace(connection, modifier)
     }
 }
 
 @Composable
-private fun ActionButton(label: String, modifier: Modifier, onClick: () -> Unit) {
+private fun ActionButton(label: String, modifier: Modifier, highlighted: Boolean = false, onClick: () -> Unit) {
     Button(
         onClick = onClick,
         // 保持七等分宽度和文字居中；较矮的高度让按钮成为横向胶囊，
         // 同时为输入栏与触控板释放垂直空间。
         modifier = modifier.height(34.dp),
-        colors = ButtonDefaults.buttonColors(),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (highlighted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+        ),
         contentPadding = PaddingValues(horizontal = 4.dp)
     ) {
         Text(label, maxLines = 1, softWrap = false, fontSize = 16.sp, textAlign = TextAlign.Center)

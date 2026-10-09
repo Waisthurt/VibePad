@@ -2,13 +2,17 @@
 
 VibePad turns an Android phone into a low-latency LAN input companion for a Windows computer.
 
+Latest stable release: [VibePad 0.1.7](https://github.com/Waisthurt/VibePad/releases/tag/v0.1.7).
+
 ## Current milestone
 
 The repository contains a usable LAN release:
 
-- Android phone: manual IP connection, multi-line text input, paste, Enter, hold-to-delete, and a multi-touch trackpad.
+- Android phone: manual IP connection, multi-line text input, clipboard extraction, customizable shortcuts, paste, Enter, hold-to-delete, and a multi-touch trackpad.
 - Windows Agent: tray application, local WebSocket endpoint, UDP mouse-motion fast path, clipboard controls, and `SendInput` keyboard/mouse injection.
 - Shared JSON protocol specification.
+
+Upload side-swipe is enabled by default: hold Upload, slide out toward Enter while staying within Enter's vertical bounds, then release to paste and press Enter. The direction follows the shortcut layout. You can disable it in Settings; the help bubble explains the gesture.
 
 Automatic discovery and device pairing are deliberately kept outside this release.
 

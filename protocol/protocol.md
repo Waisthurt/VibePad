@@ -12,6 +12,8 @@ Transport: one WebSocket connection from Android to the Windows Agent at `ws://<
 
 The Agent writes `text` to the Windows clipboard and injects Ctrl+V into the currently focused application.
 
+With Upload side-swipe enabled (the default), a gesture starting on Upload and releasing beyond its horizontal edge toward Enter, within Enter's vertical bounds, sends `paste_text` first, then sends an `ENTER` key press only after receiving a successful `paste_result` with the same `requestId`. Enter's current position determines left or right; releasing over Enter itself is not required. Releasing inside Upload only pastes, and releasing outside in other directions or above/below Enter cancels. Disabling the setting restores normal button clicks. A failed paste or disconnected session cancels the pending Enter. This uses the existing protocol and works with the 0.1.6 Agent.
+
 ### Keyboard command
 
 ```json

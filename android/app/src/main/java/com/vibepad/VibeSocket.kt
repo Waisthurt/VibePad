@@ -19,6 +19,7 @@ import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -52,6 +53,7 @@ class VibeSocket(context: Context) {
         Thread(runnable, "VibePad reconnect").apply { isDaemon = true }
     }
     private var socket: WebSocket? = null
+    private val pendingSubmitRequests = ConcurrentHashMap.newKeySet<String>()
     private var reconnectTask: ScheduledFuture<*>? = null
     @Volatile private var connected = false
     @Volatile private var udpReady = false
@@ -79,6 +81,8 @@ class VibeSocket(context: Context) {
     var edgeMotionSpeed by mutableFloatStateOf(preferences.getFloat("edge_motion_speed", 1f))
         private set
     var autoReconnectEnabled by mutableStateOf(preferences.getBoolean("auto_reconnect", true))
+        private set
+    var uploadSideSwipeEnabled by mutableStateOf(preferences.getBoolean("upload_side_swipe", true))
         private set
     var extractedClipboard by mutableStateOf<String?>(null)
         private set
@@ -130,9 +134,15 @@ class VibeSocket(context: Context) {
         preferences.edit().putString("quick_action_order", order.joinToString(",") { it.id }).apply()
     }
 
+    fun updateUploadSideSwipe(enabled: Boolean) {
+        uploadSideSwipeEnabled = enabled
+        preferences.edit().putBoolean("upload_side_swipe", enabled).apply()
+    }
+
     private fun startConnection(host: String, automatic: Boolean) {
         val generation = ++connectionGeneration
         socket?.cancel()
+        pendingSubmitRequests.clear()
         clearPendingInput()
         connected = false
         udpReady = false
@@ -151,10 +161,11 @@ class VibeSocket(context: Context) {
                     update(ConnectionState.CONNECTED, "已连接：$host")
                 }
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (generation == connectionGeneration) handleMessage(text)
+                    if (generation == connectionGeneration) handleMessage(text, webSocket)
                 }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (generation != connectionGeneration) return
+                    pendingSubmitRequests.clear()
                     connected = false
                     udpReady = false
                     udpScrollReady = false
@@ -162,6 +173,7 @@ class VibeSocket(context: Context) {
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (generation != connectionGeneration) return
+                    pendingSubmitRequests.clear()
                     connected = false
                     udpReady = false
                     udpScrollReady = false
@@ -176,6 +188,7 @@ class VibeSocket(context: Context) {
         reconnectTarget = null
         cancelReconnect()
         connectionGeneration++
+        pendingSubmitRequests.clear()
         connected = false
         udpReady = false
         udpScrollReady = false
@@ -184,9 +197,13 @@ class VibeSocket(context: Context) {
         if (state != ConnectionState.DISCONNECTED) update(ConnectionState.DISCONNECTED, "未连接")
     }
 
-    fun paste(text: String) {
-        if (text.isBlank()) return
-        send(JSONObject().put("type", "paste_text").put("requestId", UUID.randomUUID().toString()).put("text", text))
+    fun paste(text: String, submitAfterPaste: Boolean = false): Boolean {
+        if (text.isBlank()) return false
+        val requestId = UUID.randomUUID().toString()
+        if (submitAfterPaste) pendingSubmitRequests.add(requestId)
+        val sent = send(JSONObject().put("type", "paste_text").put("requestId", requestId).put("text", text))
+        if (!sent) pendingSubmitRequests.remove(requestId)
+        return sent
     }
 
     fun key(key: String, action: String) = send(JSONObject().put("type", "key").put("key", key).put("action", action))
@@ -276,8 +293,12 @@ class VibeSocket(context: Context) {
         return if (parsed.size == QuickAction.defaultOrder.size && parsed.toSet() == QuickAction.defaultOrder.toSet()) parsed else QuickAction.defaultOrder
     }
 
-    private fun send(payload: JSONObject) {
-        if (state != ConnectionState.CONNECTED || socket?.send(payload.toString()) != true) showFailure("未连接到电脑")
+    private fun send(payload: JSONObject): Boolean {
+        if (state != ConnectionState.CONNECTED || socket?.send(payload.toString()) != true) {
+            showFailure("未连接到电脑")
+            return false
+        }
+        return true
     }
 
     private fun flushRemoteInput() {
@@ -331,10 +352,19 @@ class VibeSocket(context: Context) {
         pendingScroll = 0f
     }
 
-    private fun handleMessage(text: String) {
+    private fun handleMessage(text: String, webSocket: WebSocket) {
         val json = runCatching { JSONObject(text) }.getOrNull() ?: return
         when (json.optString("type")) {
-            "paste_result" -> update(ConnectionState.CONNECTED, if (json.optBoolean("success")) "已粘贴到电脑" else "粘贴失败")
+            "paste_result" -> {
+                val submit = pendingSubmitRequests.remove(json.optString("requestId"))
+                val success = json.optBoolean("success")
+                // Send Enter only after the matching paste succeeds, on the same connection.
+                if (submit && success) {
+                    val sent = webSocket.send(JSONObject().put("type", "key").put("key", "ENTER").put("action", "press").toString())
+                    if (!sent) { showFailure("回车发送失败"); return }
+                }
+                update(ConnectionState.CONNECTED, if (!success) "粘贴失败" else if (submit) "已上传并回车" else "已粘贴到电脑")
+            }
             "udp_ready" -> {
                 udpReady = true
                 udpScrollReady = json.optBoolean("scroll", false)
@@ -343,7 +373,10 @@ class VibeSocket(context: Context) {
                 if (json.optBoolean("hasText", false)) extractedClipboard = json.optString("text")
                 else statusMessage = "电脑剪贴板没有文字"
             }
-            "error" -> update(ConnectionState.CONNECTED, "错误：${json.optString("message")}")
+            "error" -> {
+                pendingSubmitRequests.clear()
+                update(ConnectionState.CONNECTED, "错误：${json.optString("message")}")
+            }
         }
     }
 
