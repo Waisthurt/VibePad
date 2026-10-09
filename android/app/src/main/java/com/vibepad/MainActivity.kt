@@ -12,8 +12,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,7 +25,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.text.KeyboardOptions
@@ -36,6 +37,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -55,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
@@ -122,12 +125,22 @@ private fun VibePadScreen(connection: VibeSocket) {
     var host by remember { mutableStateOf(connection.savedHost) }
     var text by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
+    var showExtractedToast by remember { mutableStateOf(false) }
+    var extractedToastRequest by remember { mutableStateOf(0) }
     val view = LocalView.current
 
-    LaunchedEffect(connection.extractedSelection) {
-        val extracted = connection.extractedSelection ?: return@LaunchedEffect
+    LaunchedEffect(connection.extractedClipboard) {
+        val extracted = connection.extractedClipboard ?: return@LaunchedEffect
         text = if (text.isBlank()) extracted else "$text\n$extracted"
-        connection.consumeExtractedSelection()
+        connection.consumeExtractedClipboard()
+        extractedToastRequest += 1
+    }
+
+    LaunchedEffect(extractedToastRequest) {
+        if (extractedToastRequest == 0) return@LaunchedEffect
+        showExtractedToast = true
+        delay(1500)
+        showExtractedToast = false
     }
 
     Column(
@@ -176,20 +189,32 @@ private fun VibePadScreen(connection: VibeSocket) {
             onValueChange = { text = it },
             label = { Text("输入文字或使用系统语音输入") },
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-            // 六个快捷键改为横向胶囊后，把省下的空间优先还给输入框。
-            modifier = Modifier.fillMaxWidth().height(142.dp),
+            // 七个快捷键采用更矮的横向胶囊，把省下的空间还给输入区和触控板。
+            modifier = Modifier.fillMaxWidth().height(146.dp),
             minLines = 3,
             maxLines = 5
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            ActionButton("复制", Modifier.weight(1f)) { connection.clipboard("copy"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
-            ActionButton("粘贴", Modifier.weight(1f)) { connection.clipboard("paste"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
-            ActionButton(if (connection.selectionAvailable) "提取" else "全选", Modifier.weight(1f)) { connection.smartSelection(); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
-            ActionButton("上传", Modifier.weight(1f)) { connection.paste(text); if (connection.state == ConnectionState.CONNECTED) text = "" }
-            ActionButton("回车", Modifier.weight(1f)) { connection.key("ENTER", "press"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
-            HoldBackspace(connection, Modifier.weight(1f))
+            connection.quickActionOrder.forEach { action ->
+                QuickActionButton(action, connection, text, onTextChange = { text = it }, modifier = Modifier.weight(1f))
+            }
         }
-        Touchpad(connection, Modifier.fillMaxWidth().weight(1f))
+        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            Touchpad(connection, Modifier.fillMaxSize())
+            if (showExtractedToast) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    shadowElevation = 4.dp
+                ) {
+                    Text("已提取", modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+                }
+            }
+        }
     }
     if (showSettings) {
         ControlSettings(connection, onDismiss = { showSettings = false })
@@ -201,12 +226,16 @@ private fun VibePadScreen(connection: VibeSocket) {
 private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val uriHandler = LocalUriHandler.current
+    var showKeySettings by remember { mutableStateOf(false) }
     // 设置内容需要完整显示；跳过默认的半展开停靠点，打开即到最高位置。
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
         sheetState = sheetState
     ) {
+        if (showKeySettings) {
+            KeyOrderSettings(connection, onBack = { showKeySettings = false })
+        } else {
         Column(
             modifier = Modifier
                 .padding(horizontal = 24.dp, vertical = 8.dp)
@@ -258,9 +287,22 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
                     onCheckedChange = connection::updateAutoReconnect
                 )
             }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 24.dp)
+                    .clickable { showKeySettings = true },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("键位设置", style = MaterialTheme.typography.titleMedium)
+                    Text("自定义七个快捷按键的顺序", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text("›", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.primary)
+            }
             Text("关于", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 24.dp))
             Text(
-                "版本 0.1.5",
+                "版本 0.1.6",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)
@@ -274,6 +316,122 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
                     .clickable { uriHandler.openUri("https://github.com/Waisthurt/VibePad") }
             )
         }
+        }
+    }
+}
+
+@Composable
+private fun KeyOrderSettings(connection: VibeSocket, onBack: () -> Unit) {
+    var draggedAction by remember { mutableStateOf<QuickAction?>(null) }
+    var accumulatedDragX by remember { mutableStateOf(0f) }
+    var itemWidthPx by remember { mutableStateOf(0f) }
+    val order = connection.quickActionOrder
+
+    Column(
+        modifier = Modifier
+            .padding(horizontal = 24.dp, vertical = 8.dp)
+            .navigationBarsPadding()
+            .padding(bottom = 28.dp)
+    ) {
+        Text(
+            "‹  键位设置",
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.clickable { onBack() }
+        )
+        Text(
+            "长按拖动以改变按键顺序",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 12.dp, bottom = 12.dp)
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            order.forEach { action ->
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .onSizeChanged { itemWidthPx = it.width.toFloat() }
+                        .pointerInput(action) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = {
+                                    draggedAction = action
+                                    accumulatedDragX = 0f
+                                },
+                                onDragCancel = {
+                                    draggedAction = null
+                                    accumulatedDragX = 0f
+                                },
+                                onDragEnd = {
+                                    draggedAction = null
+                                    accumulatedDragX = 0f
+                                },
+                                onDrag = { change, dragAmount ->
+                                    if (draggedAction != action || itemWidthPx <= 0f) return@detectDragGesturesAfterLongPress
+                                    change.consume()
+                                    accumulatedDragX += dragAmount.x
+                                    val threshold = itemWidthPx * 0.55f
+                                    val currentIndex = connection.quickActionOrder.indexOf(action)
+                                    val direction = when {
+                                        accumulatedDragX > threshold && currentIndex < connection.quickActionOrder.lastIndex -> 1
+                                        accumulatedDragX < -threshold && currentIndex > 0 -> -1
+                                        else -> 0
+                                    }
+                                    if (direction != 0) {
+                                        connection.updateQuickActionOrder(moveQuickAction(connection.quickActionOrder, currentIndex, currentIndex + direction))
+                                        accumulatedDragX -= direction * itemWidthPx
+                                    }
+                                }
+                            )
+                        },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (draggedAction == action) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (draggedAction == action) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(action.label, maxLines = 1, softWrap = false, fontSize = 13.sp, textAlign = TextAlign.Center)
+                    }
+                }
+            }
+        }
+        Text(
+            "恢复默认顺序",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .padding(top = 20.dp)
+                .clickable { connection.updateQuickActionOrder(QuickAction.defaultOrder) }
+        )
+    }
+}
+
+private fun moveQuickAction(order: List<QuickAction>, from: Int, to: Int): List<QuickAction> {
+    if (from !in order.indices || to !in order.indices || from == to) return order
+    return order.toMutableList().apply { add(to, removeAt(from)) }
+}
+
+@Composable
+private fun QuickActionButton(
+    action: QuickAction,
+    connection: VibeSocket,
+    text: String,
+    onTextChange: (String) -> Unit,
+    modifier: Modifier
+) {
+    val view = LocalView.current
+    when (action) {
+        QuickAction.COPY -> ActionButton(action.label, modifier) { connection.clipboard("copy"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+        QuickAction.PASTE -> ActionButton(action.label, modifier) { connection.clipboard("paste"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+        QuickAction.SELECT_ALL -> ActionButton(action.label, modifier) { connection.clipboard("select_all"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+        QuickAction.EXTRACT -> ActionButton(action.label, modifier) { connection.clipboard("extract"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+        QuickAction.UPLOAD -> ActionButton(action.label, modifier) {
+            connection.paste(text)
+            if (connection.state == ConnectionState.CONNECTED) onTextChange("")
+        }
+        QuickAction.ENTER -> ActionButton(action.label, modifier) { connection.key("ENTER", "press"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
+        QuickAction.BACKSPACE -> HoldBackspace(connection, modifier)
     }
 }
 
@@ -281,9 +439,9 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
 private fun ActionButton(label: String, modifier: Modifier, onClick: () -> Unit) {
     Button(
         onClick = onClick,
-        // 保持六等分宽度和文字居中；较矮的高度让按钮成为横向胶囊，
+        // 保持七等分宽度和文字居中；较矮的高度让按钮成为横向胶囊，
         // 同时为输入栏与触控板释放垂直空间。
-        modifier = modifier.height(42.dp),
+        modifier = modifier.height(34.dp),
         colors = ButtonDefaults.buttonColors(),
         contentPadding = PaddingValues(horizontal = 4.dp)
     ) {
@@ -436,8 +594,12 @@ private fun HoldBackspace(connection: VibeSocket, modifier: Modifier) {
             }
         } else connection.key("BACKSPACE", "up")
     }
-    Button(onClick = { }, interactionSource = interaction, modifier = modifier.height(42.dp)) {
-        // 这个字形右侧较宽，做视觉居中校正，不影响按钮的实际点击区域。
-        Text("⌫", modifier = Modifier.offset(x = (-4).dp))
+    Button(
+        onClick = { },
+        interactionSource = interaction,
+        modifier = modifier.height(34.dp),
+        contentPadding = PaddingValues(horizontal = 2.dp)
+    ) {
+        Text("回删", maxLines = 1, softWrap = false, fontSize = 16.sp, textAlign = TextAlign.Center)
     }
 }

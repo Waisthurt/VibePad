@@ -7,7 +7,6 @@ using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -74,7 +73,6 @@ internal static class Program
 
 internal sealed class AgentServer(int port, ClipboardWorker clipboard, InputInjector input, MouseMotionBuffer mouseMotion, UdpMouseReceiver udpMouse, Action<string> reportStatus)
 {
-    private readonly TextSelectionReader _selectionReader = new();
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -166,22 +164,7 @@ internal sealed class AgentServer(int port, ClipboardWorker clipboard, InputInje
                         mouseMotion.Add(ClampMovement(root.GetProperty("dx").GetDouble()), ClampMovement(root.GetProperty("dy").GetDouble()));
                     break;
                 case "clipboard":
-                    HandleClipboard(root);
-                    break;
-                case "selection_status":
-                    await SendAsync(socket, new { type = "selection_state", hasSelection = _selectionReader.HasSelection() }, token);
-                    break;
-                case "smart_selection":
-                    var selectedText = _selectionReader.GetSelectedText();
-                    if (selectedText is { Length: > 0 })
-                    {
-                        await SendAsync(socket, new { type = "selection_result", text = selectedText }, token);
-                    }
-                    else
-                    {
-                        input.TapCtrlA();
-                        await SendAsync(socket, new { type = "selection_action", action = "select_all" }, token);
-                    }
+                    await HandleClipboardAsync(root, socket, token);
                     break;
                 case "mouse_scroll":
                     if (!udpMouse.IsScrollActiveFor(remoteAddress))
@@ -235,12 +218,17 @@ internal sealed class AgentServer(int port, ClipboardWorker clipboard, InputInje
         input.MouseButton(button, action);
     }
 
-    private void HandleClipboard(JsonElement message)
+    private async Task HandleClipboardAsync(JsonElement message, WebSocket socket, CancellationToken token)
     {
         switch (message.GetProperty("action").GetString())
         {
             case "copy": input.TapCtrlC(); break;
             case "paste": input.TapCtrlV(); break;
+            case "select_all": input.TapCtrlA(); break;
+            case "extract":
+                var text = await clipboard.ReadTextAsync(token);
+                await SendAsync(socket, new { type = "clipboard_result", text = text ?? "", hasText = !string.IsNullOrWhiteSpace(text) }, token);
+                break;
             default: throw new InvalidOperationException("Unsupported clipboard action.");
         }
     }
@@ -284,29 +272,23 @@ internal sealed class ClipboardWorker : IDisposable
         return completion.Task;
     }
 
-    public void Dispose() { _jobs.CompleteAdding(); _thread.Join(TimeSpan.FromSeconds(2)); _jobs.Dispose(); }
-}
-
-internal sealed class TextSelectionReader
-{
-    public bool HasSelection() => GetSelectedText() is { Length: > 0 };
-
-    public string? GetSelectedText()
+    public Task<string?> ReadTextAsync(CancellationToken token)
     {
-        try
+        var completion = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _jobs.Add(() =>
         {
-            var focused = AutomationElement.FocusedElement;
-            if (focused is null || !focused.TryGetCurrentPattern(TextPattern.Pattern, out var pattern) || pattern is not TextPattern textPattern)
-                return null;
-
-            var text = string.Concat(textPattern.GetSelection().Select(range => range.GetText(-1)));
-            return string.IsNullOrWhiteSpace(text) ? null : text;
-        }
-        catch (Exception e) when (e is ElementNotAvailableException or InvalidOperationException or COMException)
-        {
-            return null;
-        }
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                completion.SetResult(Clipboard.ContainsText() ? Clipboard.GetText() : null);
+            }
+            catch (Exception e) { completion.SetException(e); }
+            return Task.CompletedTask;
+        }, token);
+        return completion.Task;
     }
+
+    public void Dispose() { _jobs.CompleteAdding(); _thread.Join(TimeSpan.FromSeconds(2)); _jobs.Dispose(); }
 }
 
 internal sealed class InputInjector
