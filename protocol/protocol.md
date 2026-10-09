@@ -2,6 +2,16 @@
 
 Transport: one WebSocket connection from Android to the Windows Agent at `ws://<computer-ip>:8765/vibepad/`. Each message is UTF-8 JSON.
 
+## QR connection — format v1
+
+The Windows window generates the following QR content locally for the selected LAN IPv4 address:
+
+```text
+vibepad://connect?host=192.168.1.23&port=8765&v=1
+```
+
+Android recognizes QR codes offline, validates this exact format (private LAN IPv4, fixed port `8765`, format version `1`), fills the IP field, and uses the existing connection flow. Unrelated or unsupported codes remain on the scan screen with an explanation. Canceling or denying camera permission leaves manual connection available. The Windows QR updates when the selected address or local network changes. This is an address shortcut; device pairing is unchanged.
+
 ## Client to Agent
 
 ### Paste text

@@ -21,7 +21,7 @@ internal sealed record LocalNetworkAddress(IPAddress Address, string InterfaceNa
 
 internal static class Program
 {
-    private const int Port = 8765;
+    private const int Port = ConnectionQr.Port;
     private const int MouseUdpPort = 8767;
     private const string InstanceMutexName = "VibePad.Agent.SingleInstance";
     internal const string ShowWindowEventName = "VibePad.Agent.ShowWindow";

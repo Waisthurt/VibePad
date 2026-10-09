@@ -1,11 +1,15 @@
 package com.vibepad
 
 import android.os.Bundle
+import android.Manifest
+import android.content.pm.PackageManager
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -51,6 +56,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -73,9 +79,15 @@ import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -139,9 +151,17 @@ private fun VibePadScreen(connection: VibeSocket) {
     var host by remember { mutableStateOf(connection.savedHost) }
     var text by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(false) }
+    var scanError by remember { mutableStateOf<String?>(null) }
     var showExtractedToast by remember { mutableStateOf(false) }
     var extractedToastRequest by remember { mutableStateOf(0) }
     val view = LocalView.current
+    val context = LocalContext.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) { scanError = null; showScanner = true }
+        else scanError = "未获得相机权限，可以继续手动填写电脑 IP"
+    }
 
     LaunchedEffect(connection.extractedClipboard) {
         val extracted = connection.extractedClipboard ?: return@LaunchedEffect
@@ -188,16 +208,38 @@ private fun VibePadScreen(connection: VibeSocket) {
                 maxLines = 1
             )
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             OutlinedTextField(
                 value = host,
                 onValueChange = { host = it },
-                label = { Text("电脑 IP") },
+                placeholder = { Text("电脑 IP") },
                 singleLine = true,
-                modifier = Modifier.weight(1f)
+                shape = RoundedCornerShape(20.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.weight(1f).height(56.dp).semantics { contentDescription = "电脑 IP 地址" }
             )
-            Button(onClick = { connection.connect(host) }, modifier = Modifier.height(56.dp)) { Text("连接") }
+            OutlinedButton(
+                onClick = {
+                    keyboard?.hide()
+                    if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                        scanError = "设备没有可用相机，可以手动填写电脑 IP"
+                    } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        scanError = null
+                        showScanner = true
+                    } else cameraPermission.launch(Manifest.permission.CAMERA)
+                },
+                modifier = Modifier.size(width = 80.dp, height = 56.dp),
+                shape = RoundedCornerShape(percent = 50),
+                contentPadding = PaddingValues(horizontal = 16.dp)
+            ) { Icon(Icons.Outlined.QrCodeScanner, contentDescription = "扫码连接", modifier = Modifier.size(24.dp)) }
+            Button(
+                onClick = { connection.connect(host) },
+                modifier = Modifier.size(width = 88.dp, height = 56.dp),
+                shape = RoundedCornerShape(percent = 50),
+                contentPadding = PaddingValues(horizontal = 16.dp)
+            ) { Text("连接", maxLines = 1) }
         }
+        scanError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
         OutlinedTextField(
             value = text,
             onValueChange = { text = it },
@@ -228,6 +270,14 @@ private fun VibePadScreen(connection: VibeSocket) {
     }
     if (showSettings) {
         ControlSettings(connection, onDismiss = { showSettings = false })
+    }
+    if (showScanner) {
+        QrScanDialog(onDismiss = { showScanner = false }, onHost = { scannedHost ->
+            showScanner = false
+            scanError = null
+            host = scannedHost
+            connection.connect(scannedHost)
+        })
     }
 }
 
@@ -314,7 +364,7 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
             }
             Text("关于", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 24.dp))
             Text(
-                "版本 0.1.7",
+                "版本 0.1.8-preview",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)

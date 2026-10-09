@@ -8,7 +8,7 @@ Latest stable release: [VibePad 0.1.7](https://github.com/Waisthurt/VibePad/rele
 
 The repository contains a usable LAN release:
 
-- Android phone: manual IP connection, multi-line text input, clipboard extraction, customizable shortcuts, paste, Enter, hold-to-delete, and a multi-touch trackpad.
+- Android phone: QR or manual IP connection, multi-line text input, clipboard extraction, customizable shortcuts, paste, Enter, hold-to-delete, and a multi-touch trackpad.
 - Windows Agent: tray application, local WebSocket endpoint, UDP mouse-motion fast path, clipboard controls, and `SendInput` keyboard/mouse injection.
 - Shared JSON protocol specification.
 
@@ -43,7 +43,7 @@ The Agent listens on port `8765`. Windows Firewall may ask for permission. If `H
 
 Open the `android` directory in Android Studio, allow it to install its requested SDK components, and run it on an Android device connected to the same Wi-Fi network.
 
-Enter the computer's LAN IP address, not `localhost`. The Agent prints detected local IPv4 addresses at startup.
+Tap the **QR scan icon** to the left of Connect to scan the connection QR in the Windows Agent window (QR connection is available in the 0.1.8 preview). Both devices must be on the same LAN. Alternatively, enter the computer's LAN IP address, not `localhost`. Camera permission is only needed for scanning.
 
 ## Security note
 
