@@ -2,7 +2,7 @@
 
 VibePad turns an Android phone into a low-latency LAN input companion for a Windows computer.
 
-Latest stable release: [VibePad 0.1.7](https://github.com/Waisthurt/VibePad/releases/tag/v0.1.7).
+Latest stable release: [VibePad 0.1.8](https://github.com/Waisthurt/VibePad/releases/tag/v0.1.8).
 
 ## Current milestone
 
@@ -43,7 +43,7 @@ The Agent listens on port `8765`. Windows Firewall may ask for permission. If `H
 
 Open the `android` directory in Android Studio, allow it to install its requested SDK components, and run it on an Android device connected to the same Wi-Fi network.
 
-Tap the **QR scan icon** to the left of Connect to scan the connection QR in the Windows Agent window (QR connection is available in the 0.1.8 preview). Both devices must be on the same LAN. Alternatively, enter the computer's LAN IP address, not `localhost`. Camera permission is only needed for scanning.
+Tap the **QR scan icon** to the left of Connect to scan the purple connection QR in the Windows Agent window. Both devices must be on the same LAN. Alternatively, enter the computer's LAN IP address, not `localhost`. Camera permission is only needed for scanning. The scan screen adapts to system navigation bars and keeps the scan frame near the upper third of the available area.
 
 ## Security note
 

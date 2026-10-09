@@ -177,6 +177,16 @@ private fun VibePadScreen(connection: VibeSocket) {
         showExtractedToast = false
     }
 
+    if (showScanner) {
+        QrScanScreen(onDismiss = { showScanner = false }, onHost = { scannedHost ->
+            showScanner = false
+            scanError = null
+            host = scannedHost
+            connection.connect(scannedHost)
+        })
+        return
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -270,14 +280,6 @@ private fun VibePadScreen(connection: VibeSocket) {
     }
     if (showSettings) {
         ControlSettings(connection, onDismiss = { showSettings = false })
-    }
-    if (showScanner) {
-        QrScanDialog(onDismiss = { showScanner = false }, onHost = { scannedHost ->
-            showScanner = false
-            scanError = null
-            host = scannedHost
-            connection.connect(scannedHost)
-        })
     }
 }
 

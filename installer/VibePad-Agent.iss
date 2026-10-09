@@ -1,6 +1,6 @@
 #define AppName "VibePad Agent"
 #ifndef AppVersion
-#define AppVersion "0.1.8-preview"
+#define AppVersion "0.1.8"
 #endif
 #define AppPublisher "VibePad"
 #define AppExeName "VibePad.Agent.exe"

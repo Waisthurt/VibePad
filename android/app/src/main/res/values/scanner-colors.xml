@@ -1,6 +1,5 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- These override colors read by the embedded scanner library. -->
-    <color name="zxing_viewfinder_laser" tools:ignore="UnusedResources">#B99AFF</color>
     <color name="zxing_viewfinder_mask" tools:ignore="UnusedResources">#AA121015</color>
     <color name="zxing_possible_result_points" tools:ignore="UnusedResources">#D2BCFF</color>
 </resources>
