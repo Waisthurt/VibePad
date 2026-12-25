@@ -3,6 +3,7 @@ package com.vibepad
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -13,13 +14,15 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -43,27 +46,34 @@ enum class QuickAction(val id: String, val label: String) {
 class VibeSocket(context: Context) {
     private val preferences = context.getSharedPreferences("vibepad", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
-    private val client = OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .pingInterval(5, TimeUnit.SECONDS)
+        .build()
     private val udpSocket = DatagramSocket()
     private val movementLock = Any()
     private val movementScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "VibePad mouse motion").apply { isDaemon = true }
     }
-    private val reconnectScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
-        Thread(runnable, "VibePad reconnect").apply { isDaemon = true }
-    }
+    private var movementTask: ScheduledFuture<*>? = null
+    // Socket lifecycle and retry decisions run exclusively on the main thread.
+    // The motion worker sees one immutable destination for the whole batch.
+    private data class MotionTarget(val socket: WebSocket, val udp: InetAddress? = null, val udpScroll: Boolean = false)
+    @Volatile private var motionTarget: MotionTarget? = null
     private var socket: WebSocket? = null
-    private val pendingSubmitRequests = ConcurrentHashMap.newKeySet<String>()
-    private var reconnectTask: ScheduledFuture<*>? = null
-    @Volatile private var connected = false
-    @Volatile private var udpReady = false
-    @Volatile private var udpScrollReady = false
-    @Volatile private var udpDestination: InetAddress? = null
-    @Volatile private var appInForeground = true
-    @Volatile private var userDisconnected = false
-    @Volatile private var connectionGeneration = 0
-    private var reconnectTarget: String? = preferences.getString("last_successful_host", null)
+    private var reconnectTask: Runnable? = null
+    private var appInForeground = false
+    private var reconnectTarget = preferences.getString("last_successful_host", null)?.let(::parseComputerAddress)
     private var reconnectAttempt = 0
+    private var pingTimestamp: Long? = null
+    private val pingTimeout = Runnable { connectionLost("电脑响应超时") }
+    private data class PendingPaste(val id: String, val submit: Boolean, val onSuccess: () -> Unit)
+    private var pendingPaste: PendingPaste? = null
+    private val pasteTimeout = Runnable {
+        clearPaste()
+        statusMessage = "未收到粘贴确认，请检查电脑"
+    }
     private var pendingDx = 0f
     private var pendingDy = 0f
     private var pendingScroll = 0f
@@ -72,7 +82,7 @@ class VibeSocket(context: Context) {
         private set
     var statusMessage by mutableStateOf("未连接")
         private set
-    var savedHost: String = preferences.getString("host", "") ?: ""
+    var savedHost: String = reconnectTarget ?: preferences.getString("host", "").orEmpty()
         private set
     var mouseSensitivity by mutableFloatStateOf(preferences.getFloat("mouse_sensitivity", 1.35f))
         private set
@@ -89,43 +99,68 @@ class VibeSocket(context: Context) {
     var quickActionOrder by mutableStateOf(loadQuickActionOrder())
         private set
 
-    init {
-        // Mouse events can arrive in bursts. Flush the combined relative movement at a
-        // stable cadence so Wi-Fi packet timing does not become visible cursor jitter.
-        movementScheduler.scheduleAtFixedRate(::flushRemoteInput, 8, 8, TimeUnit.MILLISECONDS)
+    private fun updateMotionTimer() {
+        // Keep the 8 ms cadence only while the touchpad is usable. A timer left
+        // running in a cached app may otherwise replay missed ticks on resume.
+        if (appInForeground && motionTarget != null) {
+            if (movementTask == null) {
+                movementTask = movementScheduler.scheduleAtFixedRate(::flushRemoteInput, 8, 8, TimeUnit.MILLISECONDS)
+            }
+        } else {
+            movementTask?.cancel(false)
+            movementTask = null
+            clearPendingInput()
+        }
     }
 
     fun connect(host: String) {
-        val normalized = host.trim().removePrefix("ws://").removePrefix("http://").substringBefore('/')
-        if (normalized.isBlank()) { showFailure("请输入电脑 IP 地址"); return }
+        val normalized = parseComputerAddress(host)
+        if (normalized == null) {
+            statusMessage = "请填写电脑显示的局域网 IP"
+            if (state == ConnectionState.DISCONNECTED) state = ConnectionState.FAILED
+            return
+        }
+        if (normalized == reconnectTarget && state == ConnectionState.CONNECTING && socket != null) return
         savedHost = normalized
         preferences.edit().putString("host", normalized).apply()
         reconnectTarget = normalized
         reconnectAttempt = 0
-        userDisconnected = false
-        cancelReconnect()
         startConnection(normalized, automatic = false)
     }
 
     fun onAppForeground() {
         appInForeground = true
-        if (autoReconnectEnabled && !userDisconnected && !connected) {
-            val target = reconnectTarget ?: return
+        updateMotionTimer()
+        if (!autoReconnectEnabled) return
+        val target = reconnectTarget ?: return
+        if (state == ConnectionState.CONNECTED) {
+            // A socket can still appear open after sleep or a Wi-Fi change.
+            val now = SystemClock.elapsedRealtime()
+            pingTimestamp = now
+            main.removeCallbacks(pingTimeout)
+            if (send(JSONObject().put("type", "ping").put("timestamp", now))) {
+                main.postDelayed(pingTimeout, 2500)
+            }
+        } else if (socket == null) {
             reconnectAttempt = 0
-            cancelReconnect()
             startConnection(target, automatic = true)
         }
     }
 
     fun onAppBackground() {
         appInForeground = false
+        updateMotionTimer()
         cancelReconnect()
+        cancelPing()
     }
 
     fun updateAutoReconnect(enabled: Boolean) {
         autoReconnectEnabled = enabled
         preferences.edit().putBoolean("auto_reconnect", enabled).apply()
-        if (!enabled) cancelReconnect() else onAppForeground()
+        if (!enabled) {
+            cancelReconnect()
+            cancelPing()
+        } else if (appInForeground) onAppForeground()
     }
 
     fun updateQuickActionOrder(order: List<QuickAction>) {
@@ -140,76 +175,90 @@ class VibeSocket(context: Context) {
     }
 
     private fun startConnection(host: String, automatic: Boolean) {
-        val generation = ++connectionGeneration
-        socket?.cancel()
-        pendingSubmitRequests.clear()
-        clearPendingInput()
-        connected = false
-        udpReady = false
-        udpScrollReady = false
-        udpDestination = runCatching { InetAddress.getByName(host) }.getOrNull()
-        update(ConnectionState.CONNECTING, if (automatic) "正在自动重连 $host" else "正在连接 $host")
-        socket = client.newWebSocket(
-            Request.Builder().url("ws://$host:8765/vibepad/").build(),
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    if (generation != connectionGeneration) return
-                    connected = true
-                    reconnectAttempt = 0
-                    reconnectTarget = host
-                    preferences.edit().putString("last_successful_host", host).apply()
-                    update(ConnectionState.CONNECTED, "已连接：$host")
+        cancelReconnect()
+        clearSession()?.cancel()
+        update(ConnectionState.CONNECTING, if (automatic) "正在重连 $host" else "正在连接 $host")
+        val request = Request.Builder().url("ws://$host:8765/vibepad/").build()
+        socket = client.newWebSocket(request, object : WebSocketListener() {
+            // Recheck identity *after* posting. An older callback can arrive while
+            // the user is already scanning or connecting to a different computer.
+            private fun ifCurrent(webSocket: WebSocket, action: () -> Unit) {
+                main.post { if (socket === webSocket) action() }
+            }
+
+            override fun onOpen(webSocket: WebSocket, response: Response) = ifCurrent(webSocket) {
+                motionTarget = MotionTarget(webSocket)
+                updateMotionTimer()
+                reconnectAttempt = 0
+                preferences.edit().putString("last_successful_host", host).apply()
+                update(ConnectionState.CONNECTED, "已连接：$host")
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val json = runCatching { JSONObject(text) }.getOrNull() ?: return
+                ifCurrent(webSocket) { handleMessage(json, webSocket, host) }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = ifCurrent(webSocket) {
+                val reason = when (t) {
+                    is ConnectException -> "请检查电脑端是否已启动"
+                    is SocketTimeoutException -> "连接超时，请检查 IP 和网络"
+                    else -> "连接中断，请检查同一局域网"
                 }
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (generation == connectionGeneration) handleMessage(text, webSocket)
-                }
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (generation != connectionGeneration) return
-                    pendingSubmitRequests.clear()
-                    connected = false
-                    udpReady = false
-                    udpScrollReady = false
-                    scheduleReconnect(host, t.message ?: "请检查 IP 和防火墙")
-                }
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (generation != connectionGeneration) return
-                    pendingSubmitRequests.clear()
-                    connected = false
-                    udpReady = false
-                    udpScrollReady = false
-                    scheduleReconnect(host, "连接已断开")
+                connectionLost(reason)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                ifCurrent(webSocket) {
+                    if (code == 4001) {
+                        // Another phone has control. Never start a reconnect battle.
+                        clearSession()
+                        reconnectTarget = null
+                        preferences.edit().remove("last_successful_host").apply()
+                        update(ConnectionState.DISCONNECTED, "连接已被接管，请手动连接")
+                    } else {
+                        connectionLost("电脑端已断开", cancel = false)
+                    }
                 }
             }
-        )
+        })
     }
 
-    fun disconnect() {
-        userDisconnected = true
-        reconnectTarget = null
-        cancelReconnect()
-        connectionGeneration++
-        pendingSubmitRequests.clear()
-        connected = false
-        udpReady = false
-        udpScrollReady = false
-        socket?.close(1000, "user disconnected")
+    private fun clearSession(): WebSocket? {
+        val previous = socket
         socket = null
-        if (state != ConnectionState.DISCONNECTED) update(ConnectionState.DISCONNECTED, "未连接")
+        motionTarget = null
+        updateMotionTimer()
+        clearPaste()
+        cancelPing()
+        return previous
     }
 
-    fun paste(text: String, submitAfterPaste: Boolean = false): Boolean {
-        if (text.isBlank()) return false
+    private fun cancelPing() {
+        main.removeCallbacks(pingTimeout)
+        pingTimestamp = null
+    }
+
+    private fun clearPaste() {
+        main.removeCallbacks(pasteTimeout)
+        pendingPaste = null
+    }
+
+    fun paste(text: String, submitAfterPaste: Boolean = false, onSuccess: () -> Unit): Boolean {
+        if (text.isBlank() || pendingPaste != null) return false
         val requestId = UUID.randomUUID().toString()
-        if (submitAfterPaste) pendingSubmitRequests.add(requestId)
-        val sent = send(JSONObject().put("type", "paste_text").put("requestId", requestId).put("text", text))
-        if (!sent) pendingSubmitRequests.remove(requestId)
-        return sent
+        if (!send(JSONObject().put("type", "paste_text").put("requestId", requestId).put("text", text))) return false
+        pendingPaste = PendingPaste(requestId, submitAfterPaste, onSuccess)
+        statusMessage = "等待电脑确认粘贴"
+        main.postDelayed(pasteTimeout, 5000)
+        return true
     }
 
     fun key(key: String, action: String) = send(JSONObject().put("type", "key").put("key", key).put("action", action))
 
     fun moveMouse(dx: Float, dy: Float) {
-        if (!connected) return
+        if (movementTask == null) return
         synchronized(movementLock) {
             pendingDx += dx * mouseSensitivity
             pendingDy += dy * mouseSensitivity
@@ -231,41 +280,37 @@ class VibeSocket(context: Context) {
         preferences.edit().putFloat("edge_motion_speed", edgeMotionSpeed).apply()
     }
 
-    private fun scheduleReconnect(host: String, reason: String) {
-        if (!autoReconnectEnabled || !appInForeground || userDisconnected) {
-            update(ConnectionState.DISCONNECTED, reason)
-            return
-        }
-        if (reconnectTask?.isDone == false) return
+    private fun connectionLost(reason: String, cancel: Boolean = true) {
+        val previous = clearSession()
+        if (cancel) previous?.cancel()
+        val host = reconnectTarget
         val delays = longArrayOf(1_000, 2_000, 5_000, 10_000)
-        if (reconnectAttempt >= delays.size) {
-            update(ConnectionState.DISCONNECTED, "未连接，点击连接重试")
+        if (!autoReconnectEnabled || !appInForeground || host == null || reconnectAttempt >= delays.size) {
+            update(ConnectionState.FAILED, reason)
             return
         }
         val attempt = reconnectAttempt++
-        update(ConnectionState.CONNECTING, "正在自动重连 $host（${attempt + 1}/${delays.size}）")
-        cancelReconnect()
-        reconnectTask = reconnectScheduler.schedule(
-            {
-                if (appInForeground && autoReconnectEnabled && !userDisconnected && !connected) {
-                    startConnection(host, automatic = true)
-                }
-            },
-            delays[attempt],
-            TimeUnit.MILLISECONDS
-        )
+        update(ConnectionState.CONNECTING, "正在重连（${attempt + 1}/${delays.size}）")
+        val retry = Runnable {
+            reconnectTask = null
+            startConnection(host, automatic = true)
+        }
+        reconnectTask = retry
+        main.postDelayed(retry, delays[attempt])
     }
 
     private fun cancelReconnect() {
-        reconnectTask?.cancel(false)
+        val retry = reconnectTask ?: return
+        main.removeCallbacks(retry)
         reconnectTask = null
+        update(ConnectionState.DISCONNECTED, "未连接")
     }
 
     fun mouseButton(button: String, action: String) =
         send(JSONObject().put("type", "mouse_button").put("button", button).put("action", action))
 
     fun scroll(delta: Int) {
-        if (!connected || delta == 0) return
+        if (movementTask == null || delta == 0) return
         synchronized(movementLock) {
             pendingScroll = (pendingScroll + delta * scrollSensitivity).coerceIn(-1200f, 1200f)
         }
@@ -278,9 +323,10 @@ class VibeSocket(context: Context) {
     }
 
     fun dispose() {
-        disconnect()
+        cancelReconnect()
+        clearSession()?.close(1000, "user disconnected")
+        update(ConnectionState.DISCONNECTED, "未连接")
         movementScheduler.shutdownNow()
-        reconnectScheduler.shutdownNow()
         udpSocket.close()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
@@ -294,17 +340,18 @@ class VibeSocket(context: Context) {
     }
 
     private fun send(payload: JSONObject): Boolean {
-        if (state != ConnectionState.CONNECTED || socket?.send(payload.toString()) != true) {
-            showFailure("未连接到电脑")
-            return false
-        }
-        return true
+        if (state != ConnectionState.CONNECTED) return false
+        if (socket?.send(payload.toString()) == true) return true
+        connectionLost("发送失败，请重新连接")
+        return false
     }
 
     private fun flushRemoteInput() {
-        if (!connected) return
+        val target = motionTarget ?: return
         val input = synchronized(movementLock) {
+            if (motionTarget !== target) return
             val scroll = pendingScroll.toInt()
+            if (pendingDx == 0f && pendingDy == 0f && scroll == 0) return
             val result = Triple(pendingDx, pendingDy, scroll)
             pendingDx = 0f
             pendingDy = 0f
@@ -312,27 +359,24 @@ class VibeSocket(context: Context) {
             result
         }
         if (input.first != 0f || input.second != 0f) {
-            if (udpReady) {
-                udpDestination?.let { destination ->
-                    val packetBytes = ByteBuffer.allocate(8)
-                        .order(ByteOrder.LITTLE_ENDIAN)
-                        .putFloat(input.first)
-                        .putFloat(input.second)
-                        .array()
-                    runCatching { udpSocket.send(DatagramPacket(packetBytes, packetBytes.size, destination, 8767)) }
-                }
+            target.udp?.let { destination ->
+                val packetBytes = ByteBuffer.allocate(8)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .putFloat(input.first)
+                    .putFloat(input.second)
+                    .array()
+                runCatching { udpSocket.send(DatagramPacket(packetBytes, packetBytes.size, destination, 8767)) }
             }
-            // This is a safety fallback. A new Windows Agent ignores it after receiving its
-            // first UDP packet; an older or firewall-blocked Agent still receives movement.
+            // The Agent ignores the fallback while it is receiving UDP motion.
             val payload = JSONObject()
                 .put("type", "mouse_move")
                 .put("dx", input.first)
                 .put("dy", input.second)
-            socket?.send(payload.toString())
+            target.socket.send(payload.toString())
         }
         if (input.third != 0) {
-            if (udpScrollReady) {
-                udpDestination?.let { destination ->
+            if (target.udpScroll) {
+                target.udp?.let { destination ->
                     val packetBytes = ByteBuffer.allocate(5)
                         .order(ByteOrder.LITTLE_ENDIAN)
                         .put(1)
@@ -341,8 +385,8 @@ class VibeSocket(context: Context) {
                     runCatching { udpSocket.send(DatagramPacket(packetBytes, packetBytes.size, destination, 8767)) }
                 }
             }
-            // Keep a WebSocket fallback until the Agent has received a UDP scroll packet.
-            socket?.send(JSONObject().put("type", "mouse_scroll").put("delta", input.third).toString())
+            // UDP scrolling may become unavailable independently of movement.
+            target.socket.send(JSONObject().put("type", "mouse_scroll").put("delta", input.third).toString())
         }
     }
 
@@ -352,34 +396,38 @@ class VibeSocket(context: Context) {
         pendingScroll = 0f
     }
 
-    private fun handleMessage(text: String, webSocket: WebSocket) {
-        val json = runCatching { JSONObject(text) }.getOrNull() ?: return
+    private fun handleMessage(json: JSONObject, webSocket: WebSocket, host: String) {
         when (json.optString("type")) {
+            "pong" -> if (pingTimestamp == json.optLong("timestamp")) cancelPing()
             "paste_result" -> {
-                val submit = pendingSubmitRequests.remove(json.optString("requestId"))
-                val success = json.optBoolean("success")
-                // Send Enter only after the matching paste succeeds, on the same connection.
-                if (submit && success) {
-                    val sent = webSocket.send(JSONObject().put("type", "key").put("key", "ENTER").put("action", "press").toString())
-                    if (!sent) { showFailure("回车发送失败"); return }
+                val request = pendingPaste ?: return
+                if (request.id != json.optString("requestId")) return
+                clearPaste()
+                if (!json.optBoolean("success")) {
+                    statusMessage = "粘贴失败"
+                    return
                 }
-                update(ConnectionState.CONNECTED, if (!success) "粘贴失败" else if (submit) "已上传并回车" else "已粘贴到电脑")
+                request.onSuccess()
+                if (request.submit && !key("ENTER", "press")) return
+                statusMessage = if (request.submit) "已上传并回车" else "已粘贴到电脑"
             }
             "udp_ready" -> {
-                udpReady = true
-                udpScrollReady = json.optBoolean("scroll", false)
+                val address = InetAddress.getByName(host) // validated numeric IPv4, no DNS
+                motionTarget = MotionTarget(webSocket, address, json.optBoolean("scroll", false))
             }
-            "clipboard_result" -> main.post {
+            "clipboard_result" -> {
                 if (json.optBoolean("hasText", false)) extractedClipboard = json.optString("text")
                 else statusMessage = "电脑剪贴板没有文字"
             }
             "error" -> {
-                pendingSubmitRequests.clear()
-                update(ConnectionState.CONNECTED, "错误：${json.optString("message")}")
+                clearPaste()
+                statusMessage = "错误：${json.optString("message")}"
             }
         }
     }
 
-    private fun update(nextState: ConnectionState, text: String) = main.post { state = nextState; statusMessage = text }
-    private fun showFailure(text: String) = update(ConnectionState.FAILED, text)
+    private fun update(nextState: ConnectionState, text: String) {
+        state = nextState
+        statusMessage = text
+    }
 }

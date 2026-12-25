@@ -91,9 +91,6 @@ import androidx.core.content.ContextCompat
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
-import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -123,23 +120,27 @@ class MainActivity : ComponentActivity() {
         // Some Android 15 devices ignore the manifest value unless it is applied to the window.
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         connection = VibeSocket(applicationContext)
-        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) = connection.onAppForeground()
-            override fun onStop(owner: LifecycleOwner) {
-                releaseRemoteInput()
-                connection.onAppBackground()
-            }
-        })
         setContent { MaterialTheme(colorScheme = VibePadColors) { VibePadScreen(connection) } }
     }
 
-    override fun onDestroy() {
+    override fun onStart() {
+        super.onStart()
+        connection.onAppForeground()
+    }
+
+    override fun onStop() {
+        connection.onAppBackground()
         releaseRemoteInput()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
         connection.dispose()
         super.onDestroy()
     }
 
     private fun releaseRemoteInput() {
+        if (connection.state != ConnectionState.CONNECTED) return
         connection.key("BACKSPACE", "up")
         connection.mouseButton("left", "up")
         connection.mouseButton("right", "up")
@@ -206,16 +207,17 @@ private fun VibePadScreen(connection: VibeSocket) {
             IconButton(onClick = { connection.key("SCREENSHOT", "press"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }) {
                 Text("截图", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             }
-            Box(modifier = Modifier.weight(1f))
             Text(
                 connection.statusMessage,
+                modifier = Modifier.weight(1f),
+                textAlign = TextAlign.End,
                 style = MaterialTheme.typography.labelMedium,
                 color = when (connection.state) {
                     ConnectionState.CONNECTED -> MaterialTheme.colorScheme.primary
                     ConnectionState.FAILED -> MaterialTheme.colorScheme.error
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
-                maxLines = 1
+                maxLines = 2
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
@@ -260,7 +262,7 @@ private fun VibePadScreen(connection: VibeSocket) {
             minLines = 3,
             maxLines = 5
         )
-        QuickActionRow(connection, text, onTextChange = { text = it })
+        QuickActionRow(connection, text, onUploaded = { sent -> if (text == sent) text = "" })
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
             Touchpad(connection, Modifier.fillMaxSize())
             if (showExtractedToast) {
@@ -366,7 +368,7 @@ private fun ControlSettings(connection: VibeSocket, onDismiss: () -> Unit) {
             }
             Text("关于", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 24.dp))
             Text(
-                "版本 0.1.8-preview",
+                "版本 ${BuildConfig.VERSION_NAME}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 6.dp)
@@ -538,14 +540,13 @@ private fun moveQuickAction(order: List<QuickAction>, from: Int, to: Int): List<
 }
 
 @Composable
-private fun QuickActionRow(connection: VibeSocket, text: String, onTextChange: (String) -> Unit) {
+private fun QuickActionRow(connection: VibeSocket, text: String, onUploaded: (String) -> Unit) {
     val order = connection.quickActionOrder
     val buttonBounds = remember(order) { mutableMapOf<QuickAction, Rect>() }
     var uploadReleaseTarget by remember { mutableStateOf<QuickAction?>(null) }
     val view = LocalView.current
     val upload by rememberUpdatedState(newValue = { submitAfterPaste: Boolean ->
-        if (connection.paste(text, submitAfterPaste)) {
-            onTextChange("")
+        if (connection.paste(text, submitAfterPaste) { onUploaded(text) }) {
             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         }
     })
@@ -596,7 +597,7 @@ private fun QuickActionRow(connection: VibeSocket, text: String, onTextChange: (
     ) {
         order.forEach { action ->
             QuickActionButton(
-                action, connection, text, onTextChange,
+                action, connection, onUpload = { upload(false) },
                 modifier = Modifier.weight(1f).onGloballyPositioned { buttonBounds[action] = it.boundsInParent() },
                 highlighted = uploadReleaseTarget == action
             )
@@ -608,8 +609,7 @@ private fun QuickActionRow(connection: VibeSocket, text: String, onTextChange: (
 private fun QuickActionButton(
     action: QuickAction,
     connection: VibeSocket,
-    text: String,
-    onTextChange: (String) -> Unit,
+    onUpload: () -> Unit,
     modifier: Modifier,
     highlighted: Boolean = false
 ) {
@@ -619,9 +619,7 @@ private fun QuickActionButton(
         QuickAction.PASTE -> ActionButton(action.label, modifier) { connection.clipboard("paste"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
         QuickAction.SELECT_ALL -> ActionButton(action.label, modifier) { connection.clipboard("select_all"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
         QuickAction.EXTRACT -> ActionButton(action.label, modifier) { connection.clipboard("extract"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
-        QuickAction.UPLOAD -> ActionButton(action.label, modifier, highlighted) {
-            if (connection.paste(text)) onTextChange("")
-        }
+        QuickAction.UPLOAD -> ActionButton(action.label, modifier, highlighted, onUpload)
         QuickAction.ENTER -> ActionButton(action.label, modifier, highlighted) { connection.key("ENTER", "press"); view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP) }
         QuickAction.BACKSPACE -> HoldBackspace(connection, modifier)
     }
@@ -775,8 +773,8 @@ private fun HoldBackspace(connection: VibeSocket, modifier: Modifier) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     LaunchedEffect(pressed) {
-        if (pressed) {
-            connection.key("BACKSPACE", "down")
+        if (!pressed || !connection.key("BACKSPACE", "down")) return@LaunchedEffect
+        try {
             delay(400)
             var interval = 125L
             var elapsed = 0L
@@ -786,7 +784,9 @@ private fun HoldBackspace(connection: VibeSocket, modifier: Modifier) {
                 elapsed += interval
                 if (elapsed >= 1600) interval = 67L
             }
-        } else connection.key("BACKSPACE", "up")
+        } finally {
+            connection.key("BACKSPACE", "up")
+        }
     }
     Button(
         onClick = { },

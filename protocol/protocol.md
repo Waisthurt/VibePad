@@ -2,6 +2,8 @@
 
 Transport: one WebSocket connection from Android to the Windows Agent at `ws://<computer-ip>:8765/vibepad/`. Each message is UTF-8 JSON.
 
+The Agent accepts one active controller. A new connection takes over after the previous session releases its inputs. The Agent signals replacement with WebSocket close code `4001` and allows 200 ms for the old connection to close. A phone receiving this code stops automatic retries until the user connects manually.
+
 ## QR connection — format v1
 
 The Windows window generates the following QR content locally for the selected LAN IPv4 address:
@@ -21,6 +23,8 @@ Android recognizes QR codes offline, validates this exact format (private LAN IP
 ```
 
 The Agent writes `text` to the Windows clipboard and injects Ctrl+V into the currently focused application.
+
+Android waits up to five seconds for a matching successful `paste_result` before clearing the original draft. It preserves edits made while waiting. A failed, interrupted or unconfirmed upload leaves the draft available for manual retry. The phone never automatically resends text.
 
 With Upload side-swipe enabled (the default), a gesture starting on Upload and releasing beyond its horizontal edge toward Enter, within Enter's vertical bounds, sends `paste_text` first, then sends an `ENTER` key press only after receiving a successful `paste_result` with the same `requestId`. Enter's current position determines left or right; releasing over Enter itself is not required. Releasing inside Upload only pastes, and releasing outside in other directions or above/below Enter cancels. Disabling the setting restores normal button clicks. A failed paste or disconnected session cancels the pending Enter. This uses the existing protocol and works with the 0.1.6 Agent.
 
@@ -59,7 +63,7 @@ Permitted keys in v0: `ENTER`, `BACKSPACE`, `SCREENSHOT`. `press` means an atomi
 
 ## High-frequency mouse movement and scrolling
 
-After the WebSocket connection is accepted, a current Agent returns `{"type":"udp_ready","port":8767,"scroll":true}`. Android then sends accumulated high-frequency input to UDP port `8767`.
+When the UDP receiver is available, the Agent returns `{"type":"udp_ready","port":8767,"scroll":true}` after accepting the WebSocket. Android then sends accumulated high-frequency input to UDP port `8767`. If the UDP port is busy, the WebSocket remains usable without this message.
 
 | Input | UDP datagram |
 | --- | --- |
@@ -68,9 +72,11 @@ After the WebSocket connection is accepted, a current Agent returns `{"type":"ud
 
 Android batches both movement and scrolling at a stable 8ms cadence. The Agent accepts UDP only from the connected phone's IP address.
 
-Android keeps emitting WebSocket fallbacks. The Agent ignores a fallback only after receiving the first valid UDP datagram of the corresponding kind, but continues to use WebSocket if UDP is blocked by a firewall. Older Agents omit `scroll:true`; Android then keeps scrolling over WebSocket only.
+Android keeps emitting WebSocket fallbacks. The Agent ignores a fallback when it has received a valid UDP datagram of the corresponding kind in the last 500 ms. Movement and scrolling have independent timers. Older Agents omit `scroll:true`, so Android keeps scrolling over WebSocket only.
 
 ### Keepalive
+
+With automatic reconnect enabled, Android checks an open connection on return to the foreground. The Agent echoes the opaque integer timestamp in a `pong`. A missing reply after 2.5 seconds triggers the normal reconnect sequence with delays of 1, 2, 5 and 10 seconds.
 
 ```json
 {"type":"ping","timestamp":1783900000000}

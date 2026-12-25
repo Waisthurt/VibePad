@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -73,21 +75,24 @@ internal static class Program
 
 internal sealed class AgentServer(int port, ClipboardWorker clipboard, InputInjector input, MouseMotionBuffer mouseMotion, UdpMouseReceiver udpMouse, Action<string> reportStatus)
 {
+    private readonly object _sessionGate = new();
+    private readonly SemaphoreSlim _controller = new(1, 1);
+    private (CancellationTokenSource Lifetime, TaskCompletionSource Replaced)? _latestSession;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.ConfigureKestrel(options => options.ListenAnyIP(port, listen => listen.Protocols = HttpProtocols.Http1));
-        var app = builder.Build();
+        await using var app = builder.Build();
         app.UseWebSockets();
-        app.Map("/vibepad/", HandleContextAsync);
+        app.Map("/vibepad/", context => HandleContextAsync(context, app.Lifetime.ApplicationStopping));
         reportStatus($"正在等待手机连接（端口 {port}）");
         await app.StartAsync(cancellationToken);
         await app.WaitForShutdownAsync(cancellationToken);
     }
 
-    private async Task HandleContextAsync(HttpContext context)
+    private async Task HandleContextAsync(HttpContext context, CancellationToken stopping)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -95,30 +100,77 @@ internal sealed class AgentServer(int port, ClipboardWorker clipboard, InputInje
             return;
         }
 
-        WebSocket? socket = null;
+        using var socket = await context.WebSockets.AcceptWebSocketAsync();
+        await HandleSocketAsync(socket, context.Connection.RemoteIpAddress, context.RequestAborted, stopping);
+    }
+
+    internal async Task HandleSocketAsync(WebSocket socket, IPAddress? address, CancellationToken aborted, CancellationToken stopping)
+    {
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(aborted, stopping);
+        var replaced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_sessionGate)
+        {
+            if (session.IsCancellationRequested) return;
+            // Give the old phone a chance to stop reconnecting, even if its peer
+            // is no longer reachable and won't acknowledge a WebSocket close.
+            if (_latestSession is { } previous)
+            {
+                previous.Lifetime.CancelAfter(TimeSpan.FromMilliseconds(200));
+                previous.Replaced.TrySetResult();
+            }
+            _latestSession = (session, replaced);
+        }
+
+        // The previous controller must finish releasing its inputs before we take over.
+        var ownsInput = false;
         try
         {
-            socket = await context.WebSockets.AcceptWebSocketAsync();
-            udpMouse.AllowFrom(context.Connection.RemoteIpAddress);
-            reportStatus($"已连接：{context.Connection.RemoteIpAddress}");
-            await SendAsync(socket, new { type = "udp_ready", port = udpMouse.Port, scroll = true }, context.RequestAborted);
-            await ReceiveLoopAsync(socket, context.RequestAborted, context.Connection.RemoteIpAddress);
+            await _controller.WaitAsync(session.Token);
+            ownsInput = true;
+            session.Token.ThrowIfCancellationRequested();
+            if (replaced.Task.IsCompleted)
+            {
+                await CloseReplacedAsync(socket, session.Token);
+                return;
+            }
+            var udpReady = udpMouse.AllowFrom(address);
+            reportStatus($"已连接：{address}");
+            if (udpReady)
+                await SendAsync(socket, new { type = "udp_ready", port = udpMouse.Port, scroll = true }, session.Token);
+            await ReceiveLoopAsync(socket, session.Token, address, replaced.Task);
         }
-        catch (Exception e) when (e is not WebSocketException && e is not OperationCanceledException)
-        {
-            reportStatus($"连接错误：{e.Message}");
-        }
+        catch (OperationCanceledException) when (session.IsCancellationRequested) { }
+        catch (WebSocketException) { }
         finally
         {
-            mouseMotion.Clear();
-            udpMouse.ClearAllowedAddress();
-            input.ReleaseAll();
-            if (socket is not null) socket.Dispose();
-            reportStatus("等待手机连接");
+            try
+            {
+                if (ownsInput)
+                {
+                    udpMouse.ClearAllowedAddress();
+                    mouseMotion.Clear();
+                    input.ReleaseAll();
+                }
+            }
+            finally
+            {
+                if (ownsInput) _controller.Release();
+                lock (_sessionGate)
+                {
+                    if (_latestSession?.Lifetime == session)
+                    {
+                        _latestSession = null;
+                        reportStatus("等待手机连接");
+                    }
+                }
+            }
         }
     }
 
-    private async Task ReceiveLoopAsync(WebSocket socket, CancellationToken token, IPAddress? remoteAddress)
+    private static Task CloseReplacedAsync(WebSocket socket, CancellationToken token) =>
+        socket.CloseOutputAsync((WebSocketCloseStatus)4001, "Replaced by another connection", token);
+
+    private async Task ReceiveLoopAsync(WebSocket socket, CancellationToken token, IPAddress? remoteAddress, Task replaced)
     {
         var buffer = new byte[64 * 1024];
         while (socket.State == WebSocketState.Open && !token.IsCancellationRequested)
@@ -127,13 +179,27 @@ internal sealed class AgentServer(int port, ClipboardWorker clipboard, InputInje
             WebSocketReceiveResult result;
             do
             {
-                result = await socket.ReceiveAsync(buffer, token);
-                if (result.MessageType == WebSocketMessageType.Close) return;
+                var incoming = socket.ReceiveAsync(buffer, token);
+                // Only this loop writes to the socket. A handoff must not race a reply.
+                if (!incoming.IsCompleted) await Task.WhenAny(incoming, replaced);
+                if (replaced.IsCompleted && socket.State == WebSocketState.Open)
+                {
+                    await CloseReplacedAsync(socket, token);
+                    await incoming;
+                    return;
+                }
+                result = await incoming;
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, token);
+                    return;
+                }
                 content.Write(buffer, 0, result.Count);
                 if (content.Length > 1_000_000) throw new InvalidOperationException("Message is too large.");
             } while (!result.EndOfMessage);
 
             if (result.MessageType != WebSocketMessageType.Text) continue;
+            token.ThrowIfCancellationRequested();
             await DispatchAsync(socket, Encoding.UTF8.GetString(content.ToArray()), token, remoteAddress);
         }
     }
@@ -178,7 +244,7 @@ internal sealed class AgentServer(int port, ClipboardWorker clipboard, InputInje
                     break;
             }
         }
-        catch (Exception e)
+        catch (Exception e) when (!token.IsCancellationRequested && e is not WebSocketException)
         {
             await SendAsync(socket, new { type = "error", message = e.Message }, token);
         }
@@ -262,6 +328,7 @@ internal sealed class ClipboardWorker : IDisposable
         {
             try
             {
+                token.ThrowIfCancellationRequested();
                 Clipboard.SetText(text);
                 await Task.Delay(60, token);
                 input.TapCtrlV();
@@ -341,8 +408,17 @@ internal sealed class InputInjector
     {
         lock (_gate)
         {
-            foreach (var key in _heldKeys.ToArray()) { Send(key, true); _heldKeys.Remove(key); }
-            foreach (var button in _heldMouseButtons.ToArray()) MouseUp(button);
+            foreach (var key in _heldKeys)
+            {
+                try { Send(key, true); }
+                catch (Win32Exception e) { Trace.TraceWarning("Key release failed: {0}", e.Message); }
+            }
+            _heldKeys.Clear();
+            foreach (var button in _heldMouseButtons.ToArray())
+            {
+                try { MouseUp(button); }
+                catch (Win32Exception e) { Trace.TraceWarning("Mouse release failed: {0}", e.Message); }
+            }
         }
     }
 
@@ -389,83 +465,93 @@ internal sealed class InputInjector
 
 internal sealed class UdpMouseReceiver : IDisposable
 {
-    private readonly UdpClient _socket;
+    private const int FallbackAfterMs = 500;
+    private readonly UdpClient? _socket;
     private readonly MouseMotionBuffer _mouseMotion;
     private readonly CancellationTokenSource _cancellation = new();
     private readonly object _addressGate = new();
-    private readonly Task _receiveTask;
+    private readonly Task _receiveTask = Task.CompletedTask;
     private IPAddress? _allowedAddress;
-    private bool _mouseActive;
-    private bool _scrollActive;
+    private long? _lastMouseMs;
+    private long? _lastScrollMs;
 
     public int Port { get; }
 
-    public UdpMouseReceiver(int port, MouseMotionBuffer mouseMotion)
+    public UdpMouseReceiver(IPEndPoint endpoint, MouseMotionBuffer mouseMotion)
     {
-        Port = port;
         _mouseMotion = mouseMotion;
-        _socket = new UdpClient(new IPEndPoint(IPAddress.Any, port));
-        _receiveTask = Task.Run(ReceiveLoopAsync);
+        try
+        {
+            _socket = new UdpClient(endpoint);
+            Port = ((IPEndPoint)_socket.Client.LocalEndPoint!).Port;
+            _receiveTask = ReceiveLoopAsync(_socket);
+        }
+        catch (SocketException e)
+        {
+            Trace.TraceWarning("UDP unavailable, using WebSocket: {0}", e.Message);
+        }
     }
 
-    public void AllowFrom(IPAddress? address)
+    public bool AllowFrom(IPAddress? address)
     {
         lock (_addressGate)
         {
-            _allowedAddress = Normalize(address);
-            _mouseActive = false;
-            _scrollActive = false;
+            _allowedAddress = _receiveTask.IsCompleted ? null : Normalize(address);
+            _lastMouseMs = _lastScrollMs = null;
+            return _allowedAddress is not null;
         }
     }
 
     public bool IsActiveFor(IPAddress? address)
     {
-        lock (_addressGate) return _mouseActive && _allowedAddress?.Equals(Normalize(address)) == true;
+        lock (_addressGate) return IsRecent(address, _lastMouseMs);
     }
 
     public bool IsScrollActiveFor(IPAddress? address)
     {
-        lock (_addressGate) return _scrollActive && _allowedAddress?.Equals(Normalize(address)) == true;
+        lock (_addressGate) return IsRecent(address, _lastScrollMs);
     }
 
-    public void ClearAllowedAddress()
-    {
-        lock (_addressGate)
-        {
-            _allowedAddress = null;
-            _mouseActive = false;
-            _scrollActive = false;
-        }
-    }
+    private bool IsRecent(IPAddress? address, long? lastMs) =>
+        lastMs.HasValue && Environment.TickCount64 - lastMs.Value < FallbackAfterMs
+        && _allowedAddress?.Equals(Normalize(address)) == true;
 
-    private async Task ReceiveLoopAsync()
+    public void ClearAllowedAddress() => AllowFrom(null);
+
+    private async Task ReceiveLoopAsync(UdpClient socket)
     {
         try
         {
             while (!_cancellation.IsCancellationRequested)
             {
-                var datagram = await _socket.ReceiveAsync(_cancellation.Token);
+                var datagram = await socket.ReceiveAsync(_cancellation.Token).ConfigureAwait(false);
                 lock (_addressGate)
+                {
                     if (_allowedAddress is null || !_allowedAddress.Equals(Normalize(datagram.RemoteEndPoint.Address))) continue;
-
-                if (datagram.Buffer.Length == 8)
-                {
-                    var dx = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(datagram.Buffer.AsSpan(0, 4)));
-                    var dy = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(datagram.Buffer.AsSpan(4, 4)));
-                    if (!float.IsFinite(dx) || !float.IsFinite(dy)) continue;
-                    lock (_addressGate) _mouseActive = true;
-                    _mouseMotion.Add(Math.Clamp(dx, -500f, 500f), Math.Clamp(dy, -500f, 500f));
-                }
-                else if (datagram.Buffer.Length == 5 && datagram.Buffer[0] == 1)
-                {
-                    var delta = BinaryPrimitives.ReadInt32LittleEndian(datagram.Buffer.AsSpan(1, 4));
-                    lock (_addressGate) _scrollActive = true;
-                    _mouseMotion.AddScroll(Math.Clamp(delta, -1200, 1200));
+                    if (datagram.Buffer.Length == 8)
+                    {
+                        var dx = BinaryPrimitives.ReadSingleLittleEndian(datagram.Buffer);
+                        var dy = BinaryPrimitives.ReadSingleLittleEndian(datagram.Buffer.AsSpan(4));
+                        if (!float.IsFinite(dx) || !float.IsFinite(dy)) continue;
+                        _lastMouseMs = Environment.TickCount64;
+                        _mouseMotion.Add(Math.Clamp(dx, -500f, 500f), Math.Clamp(dy, -500f, 500f));
+                    }
+                    else if (datagram.Buffer.Length == 5 && datagram.Buffer[0] == 1)
+                    {
+                        var delta = BinaryPrimitives.ReadInt32LittleEndian(datagram.Buffer.AsSpan(1));
+                        _lastScrollMs = Environment.TickCount64;
+                        _mouseMotion.AddScroll(Math.Clamp(delta, -1200, 1200));
+                    }
                 }
             }
         }
         catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
+        catch (SocketException e)
+        {
+            Trace.TraceWarning("UDP stopped, using WebSocket: {0}", e.Message);
+        }
+        finally { ClearAllowedAddress(); }
     }
 
     private static IPAddress? Normalize(IPAddress? address) => address?.IsIPv4MappedToIPv6 == true ? address.MapToIPv4() : address;
@@ -473,7 +559,7 @@ internal sealed class UdpMouseReceiver : IDisposable
     public void Dispose()
     {
         _cancellation.Cancel();
-        _socket.Dispose();
+        _socket?.Dispose();
         try { _receiveTask.Wait(TimeSpan.FromSeconds(1)); } catch (AggregateException) { }
         _cancellation.Dispose();
     }
@@ -488,9 +574,9 @@ internal sealed class MouseMotionBuffer : IDisposable
     private double _pendingY;
     private int _pendingScroll;
 
-    public MouseMotionBuffer(InputInjector input)
+    public MouseMotionBuffer(Action<int, int> moveMouse, Action<int> scrollMouse)
     {
-        _flushTask = Task.Run(() => FlushLoopAsync(input));
+        _flushTask = Task.Run(() => FlushLoopAsync(moveMouse, scrollMouse));
     }
 
     public void Add(double dx, double dy)
@@ -517,9 +603,10 @@ internal sealed class MouseMotionBuffer : IDisposable
         }
     }
 
-    private async Task FlushLoopAsync(InputInjector injector)
+    private async Task FlushLoopAsync(Action<int, int> moveMouse, Action<int> scrollMouse)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(8));
+        var injectionFailed = false;
         try
         {
             while (await timer.WaitForNextTickAsync(_cancellation.Token))
@@ -536,8 +623,18 @@ internal sealed class MouseMotionBuffer : IDisposable
                     scroll = _pendingScroll;
                     _pendingScroll = 0;
                 }
-                if (dx != 0 || dy != 0) injector.MoveMouse(dx, dy);
-                if (scroll != 0) injector.Scroll(scroll);
+                if (dx == 0 && dy == 0 && scroll == 0) continue;
+                try
+                {
+                    if (dx != 0 || dy != 0) moveMouse(dx, dy);
+                    if (scroll != 0) scrollMouse(scroll);
+                    injectionFailed = false;
+                }
+                catch (Win32Exception e)
+                {
+                    if (!injectionFailed) Trace.TraceWarning("Mouse input failed: {0}", e.Message);
+                    injectionFailed = true;
+                }
             }
         }
         catch (OperationCanceledException) { }

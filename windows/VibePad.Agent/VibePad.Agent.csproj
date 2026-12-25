@@ -9,6 +9,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="VibePad.Agent.Tests" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
     <EmbeddedResource Include="Assets\VibePad.ico" LogicalName="VibePad.Icon" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

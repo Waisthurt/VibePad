@@ -1,3 +1,4 @@
+using System.Net;
 using Microsoft.Win32;
 
 namespace VibePad.Agent;
@@ -18,8 +19,8 @@ internal sealed class AgentRuntime : IDisposable
     public AgentRuntime(int port, int mouseUdpPort)
     {
         Addresses = Program.LocalIpv4Addresses().ToArray();
-        _mouseMotion = new MouseMotionBuffer(_input);
-        _udpMouse = new UdpMouseReceiver(mouseUdpPort, _mouseMotion);
+        _mouseMotion = new MouseMotionBuffer(_input.MoveMouse, _input.Scroll);
+        _udpMouse = new UdpMouseReceiver(new IPEndPoint(IPAddress.Any, mouseUdpPort), _mouseMotion);
         _server = new AgentServer(port, _clipboard, _input, _mouseMotion, _udpMouse, ReportStatus);
     }
 
@@ -149,7 +150,7 @@ internal sealed class VibePadTrayContext : ApplicationContext
         _showWindowCancellation.Cancel();
         try { _showWindowTask.Wait(TimeSpan.FromSeconds(1)); } catch (AggregateException) { }
         _showWindowCancellation.Dispose();
-        _runtime.Dispose();
+        _runtime.StatusChanged -= UpdateStatus;
         _trayIcon.Dispose();
         base.ExitThreadCore();
     }

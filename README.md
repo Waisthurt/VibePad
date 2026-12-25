@@ -2,7 +2,9 @@
 
 VibePad turns an Android phone into a low-latency LAN input companion for a Windows computer.
 
-Latest stable release: [VibePad 0.1.8](https://github.com/Waisthurt/VibePad/releases/tag/v0.1.8).
+Latest stable release: [VibePad 0.1.9](https://github.com/Waisthurt/VibePad/releases/tag/v0.1.9).
+
+Version 0.1.9 keeps the camera preview proportional and crops the center to the scan window. It checks the connection on return to the foreground, restores WebSocket input if UDP stops working, and keeps unsent drafts until the computer confirms the paste. A new phone takes over control from the previous one.
 
 ## Current milestone
 
@@ -37,7 +39,7 @@ Install the .NET 8 SDK, then run:
 dotnet run --project .\windows\VibePad.Agent
 ```
 
-The Agent listens on port `8765`. Windows Firewall may ask for permission. If `HttpListener` reports an access-denied error, start the terminal once as Administrator or reserve the URL namespace for your user.
+The Agent listens on TCP port `8765` and uses UDP port `8767` when available. Windows Firewall may ask for permission. Run the connection tests with `dotnet run -c Release --project .\windows\VibePad.Agent.Tests`.
 
 ### Android app
 

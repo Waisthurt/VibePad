@@ -9,6 +9,20 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ConnectionQrTest {
+    @Test fun acceptsManualIpOrCompleteAgentAddressWithoutDuplicatingThePort() {
+        listOf(" 192.168.001.023 ", "192.168.1.23:8765", "ws://192.168.1.23:8765/vibepad/",
+            "http://192.168.1.23/").forEach {
+            assertEquals("192.168.1.23", parseComputerAddress(it))
+        }
+    }
+
+    @Test fun invalidManualAddressCannotReplaceTheCurrentConnection() {
+        listOf("", "192.168.1", "192.168.1.256", "192.168.1.1:8765:8765", "192.168.1.1:80",
+            "ws://192.168.1.1/other", "localhost", "https://192.168.1.1", "8.8.8.8").forEach {
+            assertNull(it, parseComputerAddress(it))
+        }
+    }
+
     @Test fun acceptsPrivateLanAddressesAndNormalizesOctets() {
         listOf("192.168.1.23", "10.1.2.3", "172.16.1.2", "172.31.255.254").forEach {
             assertEquals(it, parseConnectionQr("vibepad://connect?host=$it&port=8765&v=1"))
